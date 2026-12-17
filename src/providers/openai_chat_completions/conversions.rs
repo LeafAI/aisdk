@@ -6,6 +6,7 @@ use crate::core::language_model::{
 use crate::core::messages::Message;
 use crate::core::tools::Tool as SdkTool;
 use crate::providers::openai_chat_completions::client::{self, types};
+use crate::providers::openai_chat_completions::extensions::ToolCallExtraContent;
 
 // ============================================================================
 // LanguageModelOptions -> ChatCompletionsOptions
@@ -236,6 +237,11 @@ impl From<Message> for types::ChatMessage {
                             name: tool_info.tool.name.clone(),
                             arguments: tool_info.input.to_string(),
                         },
+                        extra_content: tool_info
+                            .extensions
+                            .get::<ToolCallExtraContent>()
+                            .value
+                            .clone(),
                     }]),
                     tool_call_id: None,
                     reasoning_content: None,
@@ -267,6 +273,11 @@ impl From<Message> for types::ChatMessage {
                                         name: tc.tool.name,
                                         arguments: tc.input.to_string(),
                                     },
+                                    extra_content: tc
+                                        .extensions
+                                        .get::<ToolCallExtraContent>()
+                                        .value
+                                        .clone(),
                                 })
                                 .collect(),
                         )
@@ -980,6 +991,7 @@ mod tests {
                     name: name.to_string(),
                     arguments: "{}".to_string(),
                 },
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning_content: None,
@@ -1128,5 +1140,51 @@ mod tests {
         assert_eq!(opts.messages.len(), 4);
         assert_eq!(opts.messages[1].role, types::Role::Assistant);
         assert_eq!(opts.messages[1].tool_calls.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_tool_call_extra_content_round_trips_and_omits_when_none() {
+        use crate::core::AssistantMessage;
+        use crate::core::tools::{ToolCallInfo, ToolDetails};
+        use crate::providers::openai_chat_completions::extensions::ToolCallExtraContent;
+
+        let tc_with = ToolCallInfo {
+            tool: ToolDetails {
+                id: "call_1".to_string(),
+                name: "get_time".to_string(),
+            },
+            input: serde_json::json!({ "city": "Tokyo" }),
+            ..Default::default()
+        };
+        tc_with.extensions.get_mut::<ToolCallExtraContent>().value = Some(serde_json::json!({
+            "google": { "thought_signature": "sig_123" }
+        }));
+
+        let msg_with: types::ChatMessage = Message::Assistant(AssistantMessage {
+            content: LanguageModelResponseContentType::ToolCall(tc_with),
+            usage: None,
+        })
+        .into();
+        let json_with = serde_json::to_value(&msg_with).unwrap();
+        assert_eq!(
+            json_with["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_123"
+        );
+
+        let tc_without = ToolCallInfo {
+            tool: ToolDetails {
+                id: "call_2".to_string(),
+                name: "get_time".to_string(),
+            },
+            input: serde_json::json!({ "city": "Osaka" }),
+            ..Default::default()
+        };
+        let msg_without: types::ChatMessage = Message::Assistant(AssistantMessage {
+            content: LanguageModelResponseContentType::ToolCall(tc_without),
+            usage: None,
+        })
+        .into();
+        let json_without = serde_json::to_value(&msg_without).unwrap();
+        assert!(json_without["tool_calls"][0].get("extra_content").is_none());
     }
 }

@@ -11,6 +11,7 @@ use crate::core::tools::{ToolCallInfo, ToolDetails};
 use crate::error::Result;
 use crate::providers::openai_chat_completions::OpenAIChatCompletions;
 use crate::providers::openai_chat_completions::client::{self, types};
+use crate::providers::openai_chat_completions::extensions::ToolCallExtraContent;
 use async_trait::async_trait;
 use futures::StreamExt;
 
@@ -69,6 +70,9 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                         serde_json::from_str(&tool_call.function.arguments)
                             .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
                     );
+                    if let Some(extra) = tool_call.extra_content {
+                        tool_info.extensions.get_mut::<ToolCallExtraContent>().value = Some(extra);
+                    }
                     contents.push(LanguageModelResponseContentType::ToolCall(tool_info));
                 }
             }
@@ -95,7 +99,10 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
         // State for accumulating tool calls across chunks
         use std::collections::HashMap;
         use std::collections::HashSet;
-        let mut accumulated_tool_calls: HashMap<u32, (String, String, String)> = HashMap::new();
+        let mut accumulated_tool_calls: HashMap<
+            u32,
+            (String, String, String, Option<serde_json::Value>),
+        > = HashMap::new();
         // Track which tool-call indices have had ToolCallStart emitted
         let mut tool_call_start_emitted: HashSet<u32> = HashSet::new();
         // Track open text / reasoning blocks so we can emit the matching End events
@@ -168,11 +175,17 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                 String::new(),
                                 String::new(),
                                 String::new(),
+                                None,
                             ));
 
                             // Accumulate ID
                             if let Some(id) = tool_call.id {
                                 entry.0 = id;
+                            }
+
+                            // Preserve provider-specific extra_content (e.g. Gemini thought_signature)
+                            if let Some(extra) = tool_call.extra_content {
+                                entry.3 = Some(extra);
                             }
 
                             // Accumulate name and arguments
@@ -294,7 +307,9 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                 // report usage in a separate final chunk don't
                                 // yield zero-usage tool steps.
                                 let mut dones = Vec::new();
-                                for (index, (id, name, args)) in &accumulated_tool_calls {
+                                for (index, (id, name, args, extra_content)) in
+                                    &accumulated_tool_calls
+                                {
                                     let resolved_id = if id.is_empty() {
                                         format!("openai-tool-call-{index}")
                                     } else {
@@ -311,6 +326,12 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                     tool_info.input(serde_json::from_str(args).unwrap_or_else(
                                         |_| serde_json::Value::Object(serde_json::Map::new()),
                                     ));
+                                    if let Some(extra) = extra_content {
+                                        tool_info
+                                            .extensions
+                                            .get_mut::<ToolCallExtraContent>()
+                                            .value = Some(extra.clone());
+                                    }
                                     dones.push(AssistantMessage {
                                         content: LanguageModelResponseContentType::ToolCall(
                                             tool_info,

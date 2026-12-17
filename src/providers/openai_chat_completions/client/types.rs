@@ -192,6 +192,8 @@ pub(crate) struct ToolCall {
     #[serde(rename = "type")]
     pub type_: String,
     pub function: FunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -385,6 +387,8 @@ pub(crate) struct DeltaToolCall {
     pub type_: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<DeltaFunction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
