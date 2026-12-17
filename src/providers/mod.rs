@@ -66,6 +66,8 @@ pub use xai::XAI;
 // Internal module for OpenAI Chat Completions API compatible providers
 #[cfg(feature = "openaichatcompletions")]
 pub(crate) mod openai_chat_completions;
+#[cfg(feature = "openaichatcompletions")]
+pub use openai_chat_completions::extensions::ToolCallExtraContent;
 
 // [codegen]
 #[cfg(feature = "302ai")]
