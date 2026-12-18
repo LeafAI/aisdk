@@ -276,6 +276,7 @@ pub(crate) struct ChatCompletionsResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Choice {
+    #[serde(default)]
     pub index: u32,
     pub message: ChatMessage,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,6 +356,7 @@ pub(crate) struct ChatCompletionsStreamChunk {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct StreamChoice {
+    #[serde(default)]
     pub index: u32,
     pub delta: Delta,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +382,7 @@ pub(crate) struct Delta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct DeltaToolCall {
+    #[serde(default)]
     pub index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
