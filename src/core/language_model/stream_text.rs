@@ -115,6 +115,7 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                     match chunk {
                         Ok(chunk) => {
                             let mut had_tool_call = false;
+                            let mut step_finished = false;
                             for output in chunk {
                                 match output {
                                     LanguageModelStreamChunk::Done(final_msg) => {
@@ -191,26 +192,26 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                                             _ => {}
                                         }
 
-                                        // Finish the step
-                                        if let Some(ref hook) = options.on_step_finish {
-                                            hook(&options);
-                                        }
-
-                                        // Stop If
-                                        if let Some(hook) = &options.stop_when.clone()
-                                            && hook(&options)
-                                        {
-                                            let _ =
-                                                tx.send(LanguageModelStreamChunkType::Incomplete(
-                                                    "Stopped by hook".to_string(),
-                                                ));
-                                            options.stop_reason = Some(StopReason::Hook);
-                                            break;
-                                        }
+                                        step_finished = true;
                                     }
                                     LanguageModelStreamChunk::Delta(other) => {
                                         let _ = tx.send(other.clone());
                                     }
+                                }
+                            }
+                            // One provider event can complete several parallel calls.
+                            // Run the hooks only after recording the entire batch.
+                            if step_finished {
+                                if let Some(ref hook) = options.on_step_finish {
+                                    hook(&options);
+                                }
+                                if let Some(hook) = &options.stop_when
+                                    && hook(&options)
+                                {
+                                    let _ = tx.send(LanguageModelStreamChunkType::Incomplete(
+                                        "Stopped by hook".to_string(),
+                                    ));
+                                    options.stop_reason = Some(StopReason::Hook);
                                 }
                             }
                             // Prioritize continued tool call execution over text finishes

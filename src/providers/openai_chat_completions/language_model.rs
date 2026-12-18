@@ -15,6 +15,39 @@ use crate::providers::openai_chat_completions::extensions::ToolCallExtraContent;
 use async_trait::async_trait;
 use futures::StreamExt;
 
+#[derive(Default)]
+struct StreamToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+    extra_content: Option<serde_json::Value>,
+    started: bool,
+}
+
+#[derive(Default)]
+struct StreamToolCalls {
+    by_index: std::collections::BTreeMap<u64, StreamToolCall>,
+    current: u64,
+}
+
+impl StreamToolCalls {
+    fn index_for(&mut self, delta: &types::DeltaToolCall) -> u64 {
+        // Explicit indexes are authoritative. Gemini sends a distinct ID
+        // per call without an index. Bare argument fragments continue the
+        // most recent call, and a repeated ID can resume an earlier one.
+        if let Some(index) = delta.index {
+            self.current = u64::from(index);
+        } else if let Some(id) = delta.id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some((&index, _)) = self.by_index.iter().find(|(_, call)| call.id == id) {
+                self.current = index;
+            } else if let Some((&last, _)) = self.by_index.last_key_value() {
+                self.current = last + 1;
+            }
+        }
+        self.current
+    }
+}
+
 #[async_trait]
 impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
     fn name(&self) -> String {
@@ -96,15 +129,9 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
 
         let stream = self.send_and_stream(&self.settings.base_url).await?;
 
-        // State for accumulating tool calls across chunks
-        use std::collections::HashMap;
-        use std::collections::HashSet;
-        let mut accumulated_tool_calls: HashMap<
-            u32,
-            (String, String, String, Option<serde_json::Value>),
-        > = HashMap::new();
-        // Track which tool-call indices have had ToolCallStart emitted
-        let mut tool_call_start_emitted: HashSet<u32> = HashSet::new();
+        // Emit calls in index order. Gemini signs the first call of a parallel
+        // group, so replaying the group in hash order can invalidate the turn.
+        let mut calls = StreamToolCalls::default();
         // Track open text / reasoning blocks so we can emit the matching End events
         let mut text_open = false;
         let mut reasoning_open = false;
@@ -115,6 +142,7 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
         // be read and its usage silently dropped. Defer the text-completion
         // `Done` until usage arrives (trailing chunk), the stream signals
         // `[DONE]`, or the connection closes — whichever comes first.
+        let mut saw_finish = false;
         let mut pending_text_done = false;
         // Same deferral for `finish_reason: "tool_calls"`: the tool-call `Done`
         // messages are stashed here when the finish chunk carried no usage, and
@@ -170,22 +198,17 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                     // Accumulate tool call deltas
                     if let Some(tool_calls) = choice.delta.tool_calls {
                         for tool_call in tool_calls {
-                            let tool_call_index = tool_call.index;
-                            let entry = accumulated_tool_calls.entry(tool_call_index).or_insert((
-                                String::new(),
-                                String::new(),
-                                String::new(),
-                                None,
-                            ));
+                            let tool_call_index = calls.index_for(&tool_call);
+                            let entry = calls.by_index.entry(tool_call_index).or_default();
 
                             // Accumulate ID
-                            if let Some(id) = tool_call.id {
-                                entry.0 = id;
+                            if let Some(id) = tool_call.id.filter(|id| !id.is_empty()) {
+                                entry.id = id;
                             }
 
                             // Preserve provider-specific extra_content (e.g. Gemini thought_signature)
                             if let Some(extra) = tool_call.extra_content {
-                                entry.3 = Some(extra);
+                                entry.extra_content = Some(extra);
                             }
 
                             // Accumulate name and arguments
@@ -193,33 +216,31 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                 if let Some(name) = function.name
                                     && !name.is_empty()
                                 {
-                                    entry.1 = name;
+                                    entry.name = name;
                                 }
 
                                 // Emit ToolCallStart once we have both id and name
-                                if !tool_call_start_emitted.contains(&tool_call_index)
-                                    && !entry.1.is_empty()
-                                {
-                                    tool_call_start_emitted.insert(tool_call_index);
-                                    let tool_id = if entry.0.is_empty() {
+                                if !entry.started && !entry.name.is_empty() {
+                                    entry.started = true;
+                                    let tool_id = if entry.id.is_empty() {
                                         format!("openai-tool-call-{tool_call_index}")
                                     } else {
-                                        entry.0.clone()
+                                        entry.id.clone()
                                     };
                                     results.push(LanguageModelStreamChunk::Delta(
                                         LanguageModelStreamChunkType::ToolCallStart(ToolDetails {
                                             id: tool_id,
-                                            name: entry.1.clone(),
+                                            name: entry.name.clone(),
                                         }),
                                     ));
                                 }
 
                                 if let Some(args) = function.arguments {
-                                    entry.2.push_str(&args);
-                                    let tool_call_id = if entry.0.is_empty() {
+                                    entry.arguments.push_str(&args);
+                                    let tool_call_id = if entry.id.is_empty() {
                                         format!("openai-tool-call-{tool_call_index}")
                                     } else {
-                                        entry.0.clone()
+                                        entry.id.clone()
                                     };
                                     results.push(LanguageModelStreamChunk::Delta(
                                         LanguageModelStreamChunkType::ToolCallDelta {
@@ -233,10 +254,13 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                     }
 
                     if let Some(finish_reason) = choice.finish_reason {
+                        saw_finish = true;
                         let usage = chunk.usage.clone().map(|u| u.into());
 
+                        // Gemini's OpenAI endpoint ends a tool turn with "stop".
+                        // A normal text stop still takes the original path.
                         match finish_reason.as_str() {
-                            "stop" => {
+                            "stop" if calls.by_index.is_empty() => {
                                 if reasoning_open {
                                     reasoning_open = false;
                                     results.push(LanguageModelStreamChunk::Delta(
@@ -299,38 +323,56 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                     None => pending_text_done = true,
                                 }
                             }
-                            "tool_calls" | "function_call" => {
+                            "tool_calls" | "function_call" | "stop" => {
                                 // Build the accumulated tool-call `Done`s. When
                                 // this finish chunk carries no usage, defer them
                                 // (like the text path above) until the trailing
                                 // usage chunk or stream end, so providers that
                                 // report usage in a separate final chunk don't
                                 // yield zero-usage tool steps.
+                                if calls.by_index.is_empty() {
+                                    return Err(crate::error::Error::Other(
+                                        "Tool finish_reason without any tool calls".into(),
+                                    ));
+                                }
                                 let mut dones = Vec::new();
-                                for (index, (id, name, args, extra_content)) in
-                                    &accumulated_tool_calls
-                                {
+                                for (index, call) in std::mem::take(&mut calls).by_index {
+                                    let StreamToolCall {
+                                        id,
+                                        name,
+                                        arguments: args,
+                                        extra_content,
+                                        ..
+                                    } = call;
                                     let resolved_id = if id.is_empty() {
                                         format!("openai-tool-call-{index}")
                                     } else {
-                                        id.clone()
+                                        id
                                     };
-                                    let resolved_name = if name.is_empty() {
-                                        "unknown".to_string()
+                                    // Do not turn a truncated call into a real
+                                    // invocation with default arguments.
+                                    if name.is_empty() {
+                                        return Err(crate::error::Error::ToolCallError(
+                                            "Streamed tool call has no name".into(),
+                                        ));
+                                    }
+                                    let input = if args.is_empty() {
+                                        serde_json::json!({})
                                     } else {
-                                        name.clone()
+                                        serde_json::from_str(&args).map_err(|err| {
+                                            crate::error::Error::ToolCallError(format!(
+                                                "Invalid streamed tool arguments: {err}"
+                                            ))
+                                        })?
                                     };
-
-                                    let mut tool_info = ToolCallInfo::new(resolved_name);
+                                    let mut tool_info = ToolCallInfo::new(name);
                                     tool_info.id(resolved_id);
-                                    tool_info.input(serde_json::from_str(args).unwrap_or_else(
-                                        |_| serde_json::Value::Object(serde_json::Map::new()),
-                                    ));
+                                    tool_info.input(input);
                                     if let Some(extra) = extra_content {
                                         tool_info
                                             .extensions
                                             .get_mut::<ToolCallExtraContent>()
-                                            .value = Some(extra.clone());
+                                            .value = Some(extra);
                                     }
                                     dones.push(AssistantMessage {
                                         content: LanguageModelResponseContentType::ToolCall(
@@ -403,6 +445,13 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
             }
             Ok(types::ChatCompletionsStreamEvent::Open) => Ok(vec![]),
             Ok(types::ChatCompletionsStreamEvent::Done) => {
+                // Without a terminal event the request loop assumes another
+                // model step is needed and can resend this prompt indefinitely.
+                if !saw_finish {
+                    return Err(crate::error::Error::Other(
+                        "Chat stream ended without a finish_reason".into(),
+                    ));
+                }
                 // Stream signalled `[DONE]`. If a `Done` (text or tool-call) was
                 // deferred and no trailing usage chunk ever arrived, flush it now
                 // (without usage) so the assistant message is still recorded.
@@ -1337,5 +1386,155 @@ mod tests {
             .expect("tool-call Done must carry usage from the trailing chunk");
         assert_eq!(usage.input_tokens, Some(555));
         assert_eq!(usage.output_tokens, Some(63));
+    }
+
+    async fn mock_tool_stream(deltas: Vec<serde_json::Value>, finish: Option<&str>) -> MockServer {
+        let server = MockServer::start().await;
+        let mut body = String::new();
+        for delta in deltas {
+            let chunk = json!({
+                "id":"turn", "object":"chat.completion.chunk","model":"test","created":0,
+                "choices":[{"delta":{"tool_calls":[delta]}}]
+            });
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        if let Some(reason) = finish {
+            let chunk = json!({
+                "id":"turn","object":"chat.completion.chunk","model":"test","created":0,
+                "choices":[{"delta":{},"finish_reason":reason}],
+                "usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}
+            });
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn stop_hook_sees_the_entire_gemini_tool_batch() {
+        let signature = json!({"google":{"thought_signature":"signed"}});
+        let server = mock_tool_stream(vec![
+            json!({"id":"first","function":{"name":"sum","arguments":"{\"a\":1,"},"extra_content":signature}),
+            json!({"id":"second","function":{"name":"sum","arguments":"{\"a\":3,"}}),
+            json!({"function":{"arguments":"\"b\":4}"}}),
+            json!({"id":"first","function":{"arguments":"\"b\":2}"}}),
+        ],Some("stop")).await;
+        let mut request = LanguageModelRequest::builder()
+            .model(test_model(server.uri()))
+            .prompt("Add both pairs")
+            .stop_when(|_| true)
+            .build();
+        request.tools = Some(ToolList::new(vec![sum_tool()]));
+        let mut response = request.stream_text().await.unwrap();
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        while let Some(chunk) = response.stream.next().await {
+            match chunk {
+                LanguageModelStreamChunkType::ToolCallAvailable(info) => calls.push(info),
+                LanguageModelStreamChunkType::ToolCallEnd(info) => results.push(info.tool.id),
+                LanguageModelStreamChunkType::Failed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(results, ["first", "second"]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].input, json!({"a":1,"b":2}));
+        assert_eq!(calls[1].input, json!({"a":3,"b":4}));
+        assert_eq!(
+            calls[0]
+                .extensions
+                .get::<ToolCallExtraContent>()
+                .value
+                .as_ref(),
+            Some(&signature)
+        );
+        assert!(
+            calls[1]
+                .extensions
+                .get::<ToolCallExtraContent>()
+                .value
+                .is_none()
+        );
+        assert_eq!(response.usage().await.input_tokens, Some(11));
+    }
+
+    #[tokio::test]
+    async fn explicit_indices_restore_call_order_and_join_argument_fragments() {
+        let server = mock_tool_stream(vec![
+            json!({"index":1,"id":"second","function":{"name":"sum","arguments":"{\"a\":3,"}}),
+            json!({"index":0,"id":"first","function":{"name":"sum","arguments":"{\"a\":1,\"b\":2}"}}),
+            json!({"index":1,"function":{"arguments":"\"b\":4}"}}),
+        ],Some("tool_calls")).await;
+        let mut model = test_model(server.uri());
+        let mut stream = model
+            .stream_text(LanguageModelOptions::default())
+            .await
+            .unwrap();
+        let mut calls = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            for part in chunk.unwrap() {
+                if let LanguageModelStreamChunk::Done(AssistantMessage {
+                    content: LanguageModelResponseContentType::ToolCall(info),
+                    ..
+                }) = part
+                {
+                    calls.push(info);
+                }
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tool.id, "first");
+        assert_eq!(calls[1].tool.id, "second");
+        assert_eq!(calls[1].input, json!({"a":3,"b":4}));
+    }
+
+    #[tokio::test]
+    async fn done_without_finish_does_not_request_another_step() {
+        let server = mock_tool_stream(vec![], None).await;
+        let mut response = LanguageModelRequest::builder()
+            .model(test_model(server.uri()))
+            .prompt("test")
+            .build()
+            .stream_text()
+            .await
+            .unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(3), response.stream.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(chunk, Some(LanguageModelStreamChunkType::Failed{message,..}) if message.contains("finish_reason"))
+        );
+        assert!(response.stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_with_truncated_arguments_never_runs_a_tool() {
+        let server = mock_tool_stream(
+            vec![json!({"id":"call","function":{"name":"sum","arguments":"{"}})],
+            Some("stop"),
+        )
+        .await;
+        let mut request = LanguageModelRequest::builder()
+            .model(test_model(server.uri()))
+            .prompt("test")
+            .stop_when(|_| true)
+            .build();
+        request.tools = Some(ToolList::new(vec![sum_tool()]));
+        let mut response = request.stream_text().await.unwrap();
+        let mut failed = false;
+        while let Some(chunk) = response.stream.next().await {
+            match chunk {
+                LanguageModelStreamChunkType::Failed { .. } => failed = true,
+                LanguageModelStreamChunkType::ToolCallAvailable(_)
+                | LanguageModelStreamChunkType::ToolCallEnd(_) => panic!("ran a partial call"),
+                _ => {}
+            }
+        }
+        assert!(failed);
     }
 }
