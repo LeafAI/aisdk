@@ -101,7 +101,13 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                     hook(&mut options);
                 }
 
-                let response_result = model.stream_text(options.clone()).await;
+                // The HTTP request runs on this spawned task. When a caller
+                // cancels or times out, drop the pending request as well.
+                let response_result = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return Ok(()),
+                    result = model.stream_text(options.clone()) => result,
+                };
                 let mut response = match response_result {
                     Ok(r) => r,
                     Err(e) => {
@@ -111,7 +117,11 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                     }
                 };
 
-                while let Some(ref chunk) = response.next().await {
+                while let Some(ref chunk) = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return Ok(()),
+                    chunk = response.next() => chunk,
+                } {
                     match chunk {
                         Ok(chunk) => {
                             let mut had_tool_call = false;
@@ -506,6 +516,71 @@ mod tests {
                     .ok_or_else(|| crate::Error::ToolCallError("missing location".to_string()))?;
                 Ok(format!("The weather in {location} is sunny"))
             }),
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct SilentModel {
+        before_headers: bool,
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    struct DropSignal(Arc<tokio::sync::Notify>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl LanguageModel for SilentModel {
+        fn name(&self) -> String {
+            "silent".to_owned()
+        }
+
+        async fn generate_text(
+            &mut self,
+            _: LanguageModelOptions,
+        ) -> Result<LanguageModelResponse> {
+            unreachable!()
+        }
+
+        async fn stream_text(&mut self, _: LanguageModelOptions) -> Result<ProviderStream> {
+            let guard = DropSignal(self.dropped.clone());
+            self.started.notify_one();
+            if self.before_headers {
+                std::future::pending::<()>().await;
+            }
+            Ok(Box::pin(stream::pending().inspect(move |_| {
+                let _ = &guard;
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_cancels_pending_headers_and_pending_body() {
+        for before_headers in [true, false] {
+            let model = SilentModel {
+                before_headers,
+                started: Default::default(),
+                dropped: Default::default(),
+            };
+            let response = LanguageModelRequest::builder()
+                .model(model.clone())
+                .prompt("test")
+                .build()
+                .stream_text()
+                .await
+                .unwrap();
+            let bound = std::time::Duration::from_secs(2);
+            tokio::time::timeout(bound, model.started.notified())
+                .await
+                .unwrap();
+            drop(response);
+            tokio::time::timeout(bound, model.dropped.notified())
+                .await
+                .unwrap();
         }
     }
 
